@@ -1,0 +1,12 @@
+{
+  "name": "mac-sleep-tools",
+  "description": "Small read-only tools for Macs that have to finish work on their own",
+  "owner": { "name": "oneboypro" },
+  "plugins": [
+    {
+      "name": "mac-sleep-check",
+      "source": "./plugins/mac-sleep-check",
+      "description": "Ask Claude why your Mac went to sleep. Reads the Mac's own power log and changes nothing."
+    }
+  ]
+}

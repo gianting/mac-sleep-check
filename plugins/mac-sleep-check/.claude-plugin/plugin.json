@@ -1,0 +1,16 @@
+{
+  "name": "mac-sleep-check",
+  "version": "0.1.0",
+  "description": "Ask Claude why your Mac went to sleep. Reads the Mac's own power log and changes nothing.",
+  "author": {
+    "name": "oneboypro"
+  },
+  "keywords": [
+    "macos",
+    "sleep",
+    "pmset",
+    "caffeinate"
+  ],
+  "license": "MIT",
+  "homepage": "https://github.com/gianting/mac-sleep-check"
+}

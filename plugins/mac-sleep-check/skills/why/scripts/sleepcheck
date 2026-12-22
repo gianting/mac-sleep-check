@@ -1,0 +1,177 @@
+#!/usr/bin/perl
+# sleepcheck: when did this Mac sleep, and why? Read-only. It runs pmset -g and sysctl -n kern.boottime, nothing else.
+#
+#   sleepcheck                                   last night (18:00 yesterday to 12:00 today, or to now)
+#   sleepcheck --hours 6                         the last 6 hours
+#   sleepcheck --from "2026-12-20 01:00" --to "2026-12-20 09:00"
+#   sleepcheck --log saved.txt ...               read a saved copy of "pmset -g log"
+#
+# Prints names of programs, times and battery level. Never file names, web addresses or window titles.
+use strict;
+use warnings;
+use POSIX qw(mktime strftime);
+use Time::Local qw(timegm);
+use Getopt::Long;
+
+my ($hours, $from, $to, $file);
+GetOptions('hours=f' => \$hours, 'from=s' => \$from, 'to=s' => \$to, 'log=s' => \$file)
+    or die "usage: sleepcheck [--hours N | --from \"YYYY-MM-DD HH:MM\" [--to ...]] [--log FILE]\n";
+
+my %WHY = (
+    'Idle Sleep'                  => 'nobody was using the Mac and nothing was keeping it awake',
+    'Clamshell Sleep'             => 'the lid was closed',
+    'Software Sleep'              => 'someone chose Sleep, or a program asked for it',
+    'Low Power Sleep'             => 'the battery was nearly empty',
+    'Power Button Sleep'          => 'the power button was pressed',
+    'Thermal Emergency Sleep'     => 'macOS reported a heat limit',
+    'Dark Wake Thermal Emergency' => 'macOS reported a heat limit while the screen was off',
+);
+my $BACK = qr/^(?:Maintenance Sleep|Sleep Service Back to Sleep)$/;    # going back after a short wake: never the first cause
+my $BLOCK = qr/^(?:PreventUserIdleSystemSleep|NoIdleSleepAssertion|PreventSystemSleep)$/;
+my $SYSTEM = qr/^(?:powerd|kernel_task|coreaudiod|WindowServer|sharingd|cloudd|nsurlsessiond|apsd|mds|mds_stores|backupd-helper|storagekitd|useractivityd|bluetoothd|runningboardd)$/;
+my $LOOKBACK = 15 * 60;
+
+sub local_epoch {
+    my ($s) = @_;
+    my ($y, $m, $d, $H, $M) = $s =~ /^(\d{4})-(\d\d)-(\d\d)(?:[ T](\d\d):(\d\d))?$/ or die "cannot read the time \"$s\"; use \"YYYY-MM-DD HH:MM\"\n";
+    return mktime(0, $M // 0, $H // 0, $d, $m - 1, $y - 1900, 0, 0, -1);
+}
+sub at   { return strftime('%Y-%m-%d %H:%M:%S', localtime($_[0])) }
+sub span {
+    my $s = int($_[0] + 0.5);
+    return "$s s" if $s < 60;
+    return sprintf('%d min', $s / 60 + 0.5) if $s < 3570;
+    my $m = int($s / 60 + 0.5);
+    return sprintf('%d h %02d min', $m / 60, $m % 60);
+}
+
+# --- which hours -------------------------------------------------------------
+my $now = $ENV{SLEEPCHECK_NOW} ? local_epoch($ENV{SLEEPCHECK_NOW}) : time;
+my ($start, $end);
+if (defined $from) { $start = local_epoch($from); $end = defined $to ? local_epoch($to) : $now; }
+elsif (defined $hours) { $start = $now - $hours * 3600; $end = $now; }
+else {
+    my @t = localtime($now);
+    $start = mktime(0, 0, 18, $t[3] - 1, $t[4], $t[5], 0, 0, -1);
+    my $noon = mktime(0, 0, 12, $t[3], $t[4], $t[5], 0, 0, -1);
+    $end = $noon < $now ? $noon : $now;
+}
+die "the end is before the start\n" if $end <= $start;
+
+# --- read the log ------------------------------------------------------------
+my $fh;
+if (defined $file) { open($fh, '<', $file) or die "cannot open $file: $!\n"; }
+else { open($fh, '-|', '/usr/bin/pmset', '-g', 'log') or die "cannot run pmset: $!\n"; }
+
+my ($first, $last_off, @ended, @power, @sleeps, @running, $cur, $run);
+while (my $l = <$fh>) {
+    my ($y, $m, $d, $H, $M, $S, $sg, $oh, $om, $kind, $rest) =
+        $l =~ /^(\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d) ([+-])(\d\d)(\d\d) (\S+)\s+(.*)/ or next;
+    my $t = timegm($S, $M, $H, $d, $m - 1, $y) - ($sg eq '-' ? -1 : 1) * ($oh * 3600 + $om * 60);
+    $first //= $t;
+    last if $t > $end;
+    if ($rest =~ /\bUsing (AC|BATT)\b/i) {                              # every plug and unplug
+        my $is = uc $1 eq 'AC' ? 'plugged in' : 'on battery';
+        push @power, [$t, $is] if !@power || $power[-1][1] ne $is;
+    }
+    if ($kind eq 'Assertions') {
+        next if $t < $start - $LOOKBACK;
+        my ($name, $act, $type, $h, $mi, $s) = $rest =~ /^PID \d+\((.*?)\) (\w+) (\w+) ".*?" (\d+):(\d\d):(\d\d)/ or next;
+        push @ended, [$t, $name, $h * 3600 + $mi * 60 + $s, $type]
+            if $act =~ /^(?:Released|ClientDied|TimedOut|TurnedOff)$/ && $type =~ $BLOCK && $name !~ $SYSTEM;
+        next;
+    }
+    my ($pow, $charge) = $rest =~ /Using (AC|BATT)\b.*?\(Charge:\s*(\d+)%/i;
+    my %p = (power => !$pow ? undef : uc $pow eq 'AC' ? 'plugged in' : 'on battery', charge => $charge);
+    if ($kind eq 'Notification') { $last_off = $t if $rest =~ /Display is turned off/; }
+    elsif ($kind eq 'Sleep' && $rest =~ /^Entering (Sleep|DarkWake) state(?: due to '([^']*)')?/) {
+        my ($what, $why) = ($1, $2 // 'no reason given');
+        if ($what eq 'DarkWake') {
+            $run = { from => $t, why => $why, %p } if !$cur && !$run;      # screen off, still working
+        }
+        elsif ($cur) { $cur->{dark} += $t - $cur->{woke} if $cur->{woke}; $cur->{woke} = undef; push @{ $cur->{then} }, [$why, $t] if $why !~ $BACK && $why ne $cur->{why}; }
+        else {
+            if ($run) { $run->{to} = $t; push @running, $run; $why = $run->{why} if $why =~ $BACK; $run = undef; }
+            $cur = { from => $t, why => $why, off => $last_off, dark => 0, short => 0, then => [], %p };
+        }
+    }
+    elsif ($kind eq 'DarkWake') { if ($cur && !$cur->{woke}) { $cur->{woke} = $t; $cur->{short}++; } }
+    elsif (($kind eq 'Wake' && $rest =~ /^(?:DarkWake to FullWake|Wake from|FullWake)/) || ($kind eq 'Start' && $rest =~ /powerd process is started/)) {
+        my $boot = $kind eq 'Start';
+        if ($cur) {
+            if ($cur->{woke}) { $t - $cur->{woke} < 60 ? $cur->{short}-- : 0; $cur->{dark} += $t - $cur->{woke}; }
+            @$cur{qw(to boot)} = ($t, $boot); push @sleeps, $cur; $cur = undef;
+        }
+        if ($run) { $run->{to} = $t; push @running, $run; $run = undef; }
+    }
+}
+close $fh;
+if ($cur) { $cur->{dark} += $end - $cur->{woke} if $cur->{woke}; $cur->{open} = 1; $cur->{to} = $end; push @sleeps, $cur; }
+if ($run) { $run->{open} = 1; $run->{to} = $end; push @running, $run; }
+@sleeps  = grep { $_->{to} > $start && $_->{from} < $end } @sleeps;
+@running = grep { $_->{to} > $start && $_->{from} < $end && $_->{to} - $_->{from} >= 60 } @running;
+
+sub power_between {                                                      # "plugged in all the time", or each change with its time
+    my ($a, $b) = @_;
+    my ($then, @change);
+    for (@power) { if ($_->[0] <= $a) { $then = $_->[1] } elsif ($_->[0] < $b) { push @change, $_ } }
+    return undef if !defined $then && !@change;
+    return "$then all the time" if !@change;
+    return join('; ', ($then // 'unknown') . ' at first', map { $_->[1] . ' from ' . strftime('%H:%M:%S', localtime $_->[0]) } @change[0 .. ($#change > 5 ? 5 : $#change)]);
+}
+
+# --- report ------------------------------------------------------------------
+print 'CHECKED ', at($start), ' to ', at($end), "\n";
+if (!defined $first) { print "The power log is empty or could not be read, so nothing can be said about these hours.\n"; exit 0; }
+print 'NOTE the log only goes back to ', at($first), "; earlier hours are unknown.\n" if $first > $start;
+print @sleeps ? 'RESULT this Mac went to sleep ' . @sleeps . (@sleeps == 1 ? ' time' : ' times') . ".\n"
+    : $first > $end ? "RESULT unknown: the log does not cover these hours.\n" : "RESULT no sleep found. If work stopped, something else stopped it.\n";
+
+my $n = 0;
+my $skip = @sleeps > 10 ? @sleeps - 10 : 0;
+print "Only the 10 longest are listed.\n" if $skip;
+my %keep = map { $_ => 1 } (sort { ($b->{to} - $b->{from}) <=> ($a->{to} - $a->{from}) } @sleeps)[0 .. ($#sleeps > 9 ? 9 : $#sleeps)];
+for my $s (@sleeps) {
+    $n++;
+    next unless $keep{$s};
+    print "\nSLEEP $n\n";
+    print '  fell asleep   ', at($s->{from}), (defined $s->{off} && $s->{from} - $s->{off} < 3600 && $s->{off} <= $s->{from} ? ' (screen off since ' . at($s->{off}) . ')' : ''), "\n";
+    print '  cause         ', $s->{why}, (exists $WHY{ $s->{why} } ? " = $WHY{$s->{why}}" : ' (no plain explanation known; quote it as it is)'), "\n";
+    my ($plug) = grep { $_->[0] <= $s->{from} + 1 } reverse @power;
+    my $cut = $plug && $plug != $power[0] && $plug->[1] eq 'on battery' && $s->{from} - $plug->[0] <= 120 ? '; the power cable was pulled at ' . strftime('%H:%M:%S', localtime $plug->[0]) . ', right before' : '';
+    print '  power then    ', $s->{power}, (defined $s->{charge} ? ", battery $s->{charge}%" : ''), $cut, "\n" if $s->{power};
+    print '  awake again   ', ($s->{open} ? 'not within the hours checked' : at($s->{to}) . ', after ' . span($s->{to} - $s->{from}) . ($s->{boot} ? ' (the Mac started up again)' : '')), "\n";
+    print '  meanwhile     ', $s->{short}, ' background wake', ($s->{short} == 1 ? '' : 's'), ' with the screen off, ', span($s->{dark}), " in total\n" if $s->{short} > 0;
+    print '  also seen     ', join('; ', map { my ($w, $t) = @$_; $w . (exists $WHY{$w} ? " = $WHY{$w}" : '') . ', at ' . strftime('%H:%M:%S', localtime $t) } do { my %u; grep { !$u{ $_->[0] }++ } @{ $s->{then} } }), "\n" if @{ $s->{then} };
+    my %e;
+    for (@ended) {
+        my ($t, $name, $held, $type) = @$_;
+        next if $s->{why} eq 'Clamshell Sleep' && $type ne 'PreventSystemSleep';     # the others never hold a closed Mac
+        next if $t > $s->{from} + 2 || $t < $s->{from} - $LOOKBACK || $held < 30;
+        $e{$name} = [$t, $held] if !$e{$name} || $t > $e{$name}[0];
+    }
+    my @e = sort { $e{$b}[0] <=> $e{$a}[0] } keys %e;
+    print '  let go before ', join('; ', map { "$_ stopped keeping it awake at " . strftime('%H:%M:%S', localtime($e{$_}[0])) . ' (had held ' . span($e{$_}[1]) . ')' } @e[0 .. ($#e > 3 ? 3 : $#e)]), "\n" if @e;
+}
+for my $r (@running) {
+    print "\nSTILL RUNNING WITH THE SCREEN OFF\n";
+    print '  from          ', at($r->{from}), " ($r->{why}", (exists $WHY{ $r->{why} } ? " = $WHY{$r->{why}}" : ''), ")\n";
+    print '  to            ', at($r->{to}), ', ', span($r->{to} - $r->{from}), "\n";
+    my $p = power_between($r->{from}, $r->{to} - 1);
+    print '  power         ', $p, "\n" if $p;
+}
+
+# --- settings now --------------------------------------------------------------
+exit 0 if defined $file;
+my ($boot) = `/usr/sbin/sysctl -n kern.boottime` =~ /sec = (\d+)/;
+print "\nSTARTED UP at ", at($boot), ": anything that was running before then was stopped.\n" if $boot && $boot > $start && $boot < $end;
+print "\nNOW\n";
+my $batt = `/usr/bin/pmset -g batt`;
+print '  power         ', ($batt =~ /AC Power/ ? 'plugged in' : 'on battery'), ($batt =~ /(\d+)%/ ? ", battery $1%" : ''), "\n";
+my ($src, %idle);
+for (split /\n/, `/usr/bin/pmset -g custom`) { if (/^(Battery|AC) Power:/) { $src = $1 } elsif ($src && /^\s*sleep\s+(\d+)/) { $idle{$src} = $1 } }
+print '  idle sleep    ', join('; ', map { ($_ eq 'AC' ? 'plugged in' : 'on battery') . ': ' . ($idle{$_} ? "on, set to $idle{$_} min" : 'off') } grep { defined $idle{$_} } qw(AC Battery)), "\n" if %idle;
+print "  disablesleep  on: this Mac does not sleep at all, lid open or closed, until it is set back\n" if `/usr/bin/pmset -g` =~ /SleepDisabled\s+1/;
+my %hold;
+for (split /\n/, `/usr/bin/pmset -g assertions`) { my ($name, $type) = /^\s+pid \d+\((.*?)\): .*? (\w+) named:/ or next; $hold{$name}++ if $type =~ $BLOCK && $name !~ $SYSTEM; }
+print '  kept awake by ', (%hold ? join(', ', sort keys %hold) : 'no app'), "\n";
