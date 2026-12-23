@@ -49,4 +49,5 @@ for name, log, args, want, never in CASES:
     if miss: print(r.stdout)
 for args in (['--from', 'yesterday'], ['--bogus'], ['--from', '2026-12-11 10:00', '--to', '2026-12-11 09:00'], ['--log', '/nope']):
     r = subprocess.run([X, *args], capture_output=True, text=True); ok = r.returncode != 0 and r.stderr; bad += not ok; print('ok  ' if ok else 'FAIL', 'refuses', args)
+r = subprocess.run(['/usr/bin/perl', '-e', 'BEGIN { $^O = "linux" } my $f = shift; do $f; die $@ if $@', X], capture_output=True, text=True); ok = r.stdout.startswith('NOT A MAC') and 'RESULT' not in r.stdout; bad += not ok; print('ok  ' if ok else 'FAIL', 'says so when this is not a Mac')
 print('all passed' if not bad else f'{bad} failed'); sys.exit(bool(bad))

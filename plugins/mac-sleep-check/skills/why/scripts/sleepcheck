@@ -45,6 +45,8 @@ sub span {
     return sprintf('%d h %02d min', $m / 60, $m % 60);
 }
 
+if ($^O ne 'darwin' && !defined $file) { print "NOT A MAC: this computer keeps no macOS power log, so there is nothing to read here.\n"; exit 0; }
+
 # --- which hours -------------------------------------------------------------
 my $now = $ENV{SLEEPCHECK_NOW} ? local_epoch($ENV{SLEEPCHECK_NOW}) : time;
 my ($start, $end);
